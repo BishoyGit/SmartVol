@@ -15,6 +15,7 @@ public sealed class TrayManager : IDisposable
     private readonly AppConfig _config;
     private readonly Action _onSettings;
     private readonly Action _onFixHotkeys;
+    private readonly Action _onRestartElevated;
     private readonly Action _onExit;
 
     private NotifyIcon? _notify;
@@ -25,12 +26,14 @@ public sealed class TrayManager : IDisposable
         AppConfig config,
         Action onSettings,
         Action onFixHotkeys,
+        Action onRestartElevated,
         Action onExit)
     {
         _audio = audio;
         _config = config;
         _onSettings = onSettings;
         _onFixHotkeys = onFixHotkeys;
+        _onRestartElevated = onRestartElevated;
         _onExit = onExit;
     }
 
@@ -94,6 +97,8 @@ public sealed class TrayManager : IDisposable
 
         menu.Items.Add(new ToolStripSeparator());
         AddMenuItem(menu, "Fix Hotkeys", _onFixHotkeys);
+        if (!NativeMethods.IsProcessElevated())
+            AddMenuItem(menu, "Restart as administrator (games)", _onRestartElevated);
         AddMenuItem(menu, "Settings", _onSettings);
         AddMenuItem(menu, "Exit", _onExit);
 

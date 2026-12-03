@@ -10,6 +10,13 @@ public sealed class AppConfig
     public int OverlayDurationMs { get; set; } = 1300;
     public double OverlayOpacity { get; set; } = 0.92;
     public bool RunAtStartup { get; set; } = false;
+
+    /// <summary>
+    /// Start at sign-in through the Task Scheduler task, which runs SmartVol
+    /// elevated (needed for games that run as administrator).
+    /// </summary>
+    public bool RunAtStartupElevated { get; set; } = false;
+
     public bool HotkeyEitherSideModifiers { get; set; } = false;
     public Dictionary<string, HotkeyBinding> Hotkeys { get; set; } = HotkeyBindings.DefaultConfig();
 
@@ -18,6 +25,12 @@ public sealed class AppConfig
         Step = Math.Clamp(Step, 0.01, 0.25);
         OverlayDurationMs = Math.Clamp(OverlayDurationMs, 400, 5000);
         OverlayOpacity = Math.Clamp(OverlayOpacity, 0.4, 1.0);
+
+        // The two startup mechanisms are mutually exclusive; the elevated task
+        // wins so SmartVol cannot be launched twice.
+        if (RunAtStartupElevated)
+            RunAtStartup = false;
+
         HiddenDevices = HiddenDevices
             .Where(id => !string.IsNullOrWhiteSpace(id))
             .Select(id => id.Trim())

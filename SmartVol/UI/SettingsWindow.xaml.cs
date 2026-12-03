@@ -51,6 +51,7 @@ public partial class SettingsWindow : Window
     private readonly Dictionary<string, HotkeyBinding> _pendingHotkeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<int> _captureMods = new();
     private bool _loading;
+    private bool _saving;
     private bool _pendingEitherSide;
     private string? _captureAction;
 
@@ -82,13 +83,45 @@ public partial class SettingsWindow : Window
             StepSlider.Value = Math.Clamp(_config.Step * 100, StepSlider.Minimum, StepSlider.Maximum);
             DurationSlider.Value = Math.Clamp(_config.OverlayDurationMs, DurationSlider.Minimum, DurationSlider.Maximum);
             OpacitySlider.Value = Math.Clamp(_config.OverlayOpacity * 100, OpacitySlider.Minimum, OpacitySlider.Maximum);
-            StartupCheck.IsChecked = _config.RunAtStartup;
+
+            // Show what Windows actually does, not just what the config claims:
+            // the user may have removed the task or the registry entry.
+            StartupCheck.IsChecked = StartupService.IsRunKeyEnabled();
+            ElevatedStartupCheck.IsChecked = StartupService.IsElevatedTaskInstalled();
+            UpdateStartupOptions();
+
             UpdateLabels();
         }
         finally
         {
             _loading = false;
         }
+    }
+
+    private void UpdateStartupOptions()
+    {
+        // The elevated task is its own startup mechanism, so the plain Run-key
+        // option is disabled while it is selected.
+        bool elevated = ElevatedStartupCheck.IsChecked == true;
+        if (elevated)
+            StartupCheck.IsChecked = false;
+
+        StartupCheck.IsEnabled = !elevated;
+        ElevatedStartupHint.Opacity = elevated ? 1.0 : 0.75;
+    }
+
+    private void OnStartupOptionChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+
+        // Only one mechanism may be active; picking one clears the other.
+        if (ReferenceEquals(sender, ElevatedStartupCheck) && ElevatedStartupCheck.IsChecked == true)
+            StartupCheck.IsChecked = false;
+        else if (ReferenceEquals(sender, StartupCheck) && StartupCheck.IsChecked == true)
+            ElevatedStartupCheck.IsChecked = false;
+
+        UpdateStartupOptions();
     }
 
     private void LoadHotkeys()
@@ -414,8 +447,12 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void OnSave(object sender, RoutedEventArgs e)
+    private async void OnSave(object sender, RoutedEventArgs e)
     {
+        if (_saving)
+            return;
+
+        _saving = true;
         try
         {
             DisarmCapture();
@@ -423,22 +460,48 @@ public partial class SettingsWindow : Window
             _config.Step = StepSlider.Value / 100.0;
             _config.OverlayDurationMs = (int)DurationSlider.Value;
             _config.OverlayOpacity = OpacitySlider.Value / 100.0;
-            _config.RunAtStartup = StartupCheck.IsChecked == true;
             _config.HotkeyEitherSideModifiers = _pendingEitherSide;
             _config.Hotkeys = _pendingHotkeys.ToDictionary(
                 kv => kv.Key, kv => kv.Value.Clone(),
                 StringComparer.OrdinalIgnoreCase);
 
-            StartupService.SetEnabled(_config.RunAtStartup);
+            bool wantElevated = ElevatedStartupCheck.IsChecked == true;
+            bool wantRunKey = StartupCheck.IsChecked == true && !wantElevated;
+
+            // Creating/removing the scheduled task may raise a UAC prompt, so
+            // keep it off the UI thread.
+            var startup = await Task.Run(() =>
+            {
+                bool ok = StartupService.ApplyStartup(wantRunKey, wantElevated, out string? error);
+                return (Ok: ok, Error: error);
+            });
+
+            // Always persist the state that actually exists now.
+            _config.RunAtStartupElevated = StartupService.IsElevatedTaskInstalled();
+            _config.RunAtStartup = !_config.RunAtStartupElevated && StartupService.IsRunKeyEnabled();
+
             _configService.Save(_config);
             _onChanged();
+
+            if (!startup.Ok)
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    (startup.Error ?? "The startup option could not be applied.") +
+                    "\n\nAll other settings were saved.",
+                    "SmartVol", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+
+            Close();
         }
         catch (Exception ex)
         {
             AppLogger.Error("Settings save failed", ex);
         }
-
-        Close();
+        finally
+        {
+            _saving = false;
+        }
     }
 
     private void OnCancel(object sender, RoutedEventArgs e)

@@ -180,7 +180,19 @@
 
                         <TextBlock Text="Startup" Style="{StaticResource SectionHeader}"/>
                         <CheckBox x:Name="StartupCheck" Content="Run SmartVol when Windows starts"
-                                  Foreground="#EDEDEF" FontSize="12.5" Margin="0,6,0,0"/>
+                                  Foreground="#EDEDEF" FontSize="12.5" Margin="0,6,0,0"
+                                  Click="OnStartupOptionChanged"/>
+                        <CheckBox x:Name="ElevatedStartupCheck"
+                                  Content="Start as administrator when Windows starts"
+                                  Foreground="#EDEDEF" FontSize="12.5" Margin="0,10,0,0"
+                                  Click="OnStartupOptionChanged"/>
+                        <TextBlock x:Name="ElevatedStartupHint" Style="{StaticResource SectionHint}"
+                                   Margin="24,4,0,4">
+                            Creates a scheduled task named “SmartVol” that starts it at sign-in with full
+                            rights, so games that run as administrator keep their hotkeys and icon.
+                            Windows asks for permission once, now; at sign-in it starts silently.
+                            This replaces the normal startup entry.
+                        </TextBlock>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

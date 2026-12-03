@@ -1,12 +1,7 @@
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using System.ComponentModel;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 
@@ -14,99 +9,100 @@ namespace SmartVol.Services;
 
 public sealed record AudioDeviceInfo(string Id, string FriendlyName);
 
+/// <summary>State of a per-app audio session after a volume change.</summary>
+public readonly record struct AppVolumeState(
+    bool HasSession,
+    double Volume,
+    bool Muted,
+    string? DeviceFriendlyName);
+
 /// <summary>
-/// All CoreAudio access (per-app sessions, master volume, and device list).
-/// Session enumeration skips expired sessions up-front and uses an in-loop
-/// name fallback.
+/// All CoreAudio access (per-app sessions, master volume, and the device list).
+///
+/// Session lookup is deliberately not limited to the default endpoint: a game
+/// keeps rendering to the device it opened, so after the user switches the
+/// default output (or when a game uses the "communications" role) the session
+/// can live on a different device. Every active render endpoint is searched,
+/// exact process id first, then a process-name match for launchers that play
+/// audio from a helper process.
 /// </summary>
 public sealed class AudioService
 {
-    private readonly object _appIconLoadLock = new();
-    private readonly Dictionary<(int Pid, long StartTimeTicks), Task<ImageSource?>> _appIconLoads = new();
-    private readonly Dictionary<string, ImageSource?> _appIconCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly object _appIconCacheLock = new();
-    private readonly string _appIconCacheDirectory = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SmartVol", "IconCache");
     private ImageSource? _systemIcon;
 
     private static float Clamp01(float value) => value < 0f ? 0f : value > 1f ? 1f : value;
 
-    public bool TryAdjustAppVolume(int pid, string? processName, double step, out double newVolume, out bool hasSession)
+    /// <summary>
+    /// Adjusts the audio-session volume of <paramref name="pid"/> by
+    /// <paramref name="step"/> and reports the resulting state.
+    /// </summary>
+    public bool TryAdjustAppVolume(
+        int pid, string? processName, double step,
+        out AppVolumeState state, out int devicesScanned)
     {
-        newVolume = 0;
-        hasSession = false;
+        state = default;
+        devicesScanned = 0;
+
+        if (pid <= 0)
+            return false;
 
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            using var sessionManager = device.AudioSessionManager;
-            using var sessions = sessionManager.Sessions;
-
-            AudioSessionControl? target = null;
-            var fallbackSessions = new List<(AudioSessionControl Session, uint Pid)>();
-
-            for (int i = 0; i < sessions.Count; i++)
+            var devices = GetCandidateDevices(enumerator);
+            try
             {
-                var session = sessions[i];
-                uint sessionPid;
-                try
+                foreach (var device in devices)
                 {
-                    if (session.State == AudioSessionState.AudioSessionStateExpired)
-                        continue;
-                    sessionPid = session.GetProcessID;
-                }
-                catch
-                {
-                    // Stale session whose owner just exited — skip it.
-                    continue;
-                }
+                    devicesScanned++;
 
-                if (sessionPid == (uint)pid)
-                {
-                    target = session;
-                    break;
-                }
-
-                fallbackSessions.Add((session, sessionPid));
-            }
-
-            if (target == null && !string.IsNullOrEmpty(processName))
-            {
-                foreach (var entry in fallbackSessions)
-                {
-                    if (string.Equals(GetSessionProcessName(entry.Pid), processName, StringComparison.OrdinalIgnoreCase))
+                    AudioSessionControl? session = null;
+                    try
                     {
-                        target = entry.Session;
-                        break;
+                        session = FindSession(device, pid, processName);
+                        if (session == null)
+                            continue;
+
+                        var volume = session.SimpleAudioVolume;
+                        float current = volume.Volume;
+                        float next = Clamp01(current + (float)step);
+                        if (Math.Abs(next - current) > 1e-6f)
+                            volume.Volume = next;
+
+                        state = new AppVolumeState(true, next, SafeMute(volume), SafeDeviceName(device));
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Error($"Audio session access failed for pid={pid}", ex);
+                    }
+                    finally
+                    {
+                        session?.Dispose();
                     }
                 }
             }
-
-            if (target == null)
-                return false;
-
-            try
+            finally
             {
-                float current = target.SimpleAudioVolume.Volume;
-                float next = Clamp01(current + (float)step);
-                target.SimpleAudioVolume.Volume = next;
-                newVolume = next;
-                hasSession = true;
-                return true;
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Error($"Failed to set app volume pid={pid}", ex);
-                return false;
+                foreach (var device in devices)
+                {
+                    try
+                    {
+                        device.Dispose();
+                    }
+                    catch
+                    {
+                        // Device disappeared mid-enumeration — ignore.
+                    }
+                }
             }
         }
         catch (Exception ex)
         {
             AppLogger.Error("TryAdjustAppVolume failed", ex);
-            return false;
         }
+
+        return false;
     }
 
     public bool TryAdjustMasterVolume(double step, out double newVolume)
@@ -137,7 +133,8 @@ public sealed class AudioService
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            using var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            foreach (var device in devices)
             {
                 try
                 {
@@ -146,6 +143,17 @@ public sealed class AudioService
                 catch (Exception ex)
                 {
                     AppLogger.Error("Skipping unreadable audio endpoint", ex);
+                }
+                finally
+                {
+                    try
+                    {
+                        device.Dispose();
+                    }
+                    catch
+                    {
+                        // Ignore.
+                    }
                 }
             }
         }
@@ -174,193 +182,6 @@ public sealed class AudioService
     public void SetDefaultDevice(string deviceId) =>
         DefaultDevicePolicy.SetDefaultEndpoint(deviceId);
 
-    public Task<ImageSource?> GetAppIconAsync(int pid, long processStartTimeUtcTicks)
-    {
-        var processKey = (pid, processStartTimeUtcTicks);
-        lock (_appIconLoadLock)
-        {
-            if (_appIconLoads.TryGetValue(processKey, out var existing))
-                return existing;
-
-            var load = Task.Run(() => LoadAppIcon(pid, processStartTimeUtcTicks));
-            _appIconLoads.Add(processKey, load);
-            _ = load.ContinueWith(
-                completed =>
-                {
-                    lock (_appIconLoadLock)
-                    {
-                        if (_appIconLoads.TryGetValue(processKey, out var current) &&
-                            ReferenceEquals(current, completed))
-                        {
-                            _appIconLoads.Remove(processKey);
-                        }
-                    }
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-            return load;
-        }
-    }
-
-    private ImageSource? LoadAppIcon(int pid, long expectedStartTimeUtcTicks)
-    {
-        try
-        {
-            using var process = Process.GetProcessById(pid);
-            if (expectedStartTimeUtcTicks != 0)
-            {
-                try
-                {
-                    if (process.StartTime.ToUniversalTime().Ticks != expectedStartTimeUtcTicks)
-                        return null;
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.Error($"Failed to verify process start time for app icon pid={pid}", ex);
-                }
-            }
-
-            string? exePath = null;
-            try
-            {
-                exePath = process.MainModule?.FileName;
-            }
-            catch
-            {
-                // Protected games can deny module enumeration while allowing a limited path query.
-            }
-
-            if (string.IsNullOrWhiteSpace(exePath))
-                exePath = GetProcessImagePath(pid);
-
-            if (string.IsNullOrWhiteSpace(exePath))
-                return null;
-
-            var exe = new FileInfo(exePath);
-            string cacheKey = $"{exe.FullName}|{exe.Length}|{exe.LastWriteTimeUtc.Ticks}";
-            lock (_appIconCacheLock)
-            {
-                if (_appIconCache.TryGetValue(cacheKey, out var cached))
-                    return cached;
-            }
-
-            string cacheFile = Path.Combine(
-                _appIconCacheDirectory,
-                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheKey))) + ".png");
-            ImageSource? image = File.Exists(cacheFile) ? LoadCachedIcon(cacheFile) : null;
-            if (image == null)
-            {
-                image = ExtractAppIcon(exePath);
-                if (image != null)
-                    SaveCachedIcon(image, cacheFile);
-            }
-
-            lock (_appIconCacheLock)
-            {
-                _appIconCache[cacheKey] = image;
-            }
-
-            return image;
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error($"Failed to load app icon for pid={pid}", ex);
-            return null;
-        }
-    }
-
-    private static string? GetProcessImagePath(int pid)
-    {
-        using var process = NativeMethods.OpenProcess(
-            NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (process.IsInvalid)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), $"Could not open process {pid} for image-path query.");
-
-        var path = new StringBuilder(32768);
-        uint size = (uint)path.Capacity;
-        if (!NativeMethods.QueryFullProcessImageName(process, 0, path, ref size))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), $"Could not query image path for process {pid}.");
-
-        return path.ToString();
-    }
-
-    private static ImageSource? LoadCachedIcon(string path)
-    {
-        try
-        {
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.UriSource = new Uri(path, UriKind.Absolute);
-            image.EndInit();
-            image.Freeze();
-            return image;
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error($"Failed to read cached app icon {path}", ex);
-            return null;
-        }
-    }
-
-    private void SaveCachedIcon(ImageSource image, string path)
-    {
-        string? tempPath = null;
-        try
-        {
-            Directory.CreateDirectory(_appIconCacheDirectory);
-            tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                var encoder = new PngBitmapEncoder();
-                encoder.Frames.Add(BitmapFrame.Create((BitmapSource)image));
-                encoder.Save(stream);
-            }
-
-            File.Move(tempPath, path, overwrite: true);
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error($"Failed to cache app icon {path}", ex);
-        }
-        finally
-        {
-            if (tempPath != null && File.Exists(tempPath))
-            {
-                try
-                {
-                    File.Delete(tempPath);
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.Error($"Failed to remove temporary icon cache file {tempPath}", ex);
-                }
-            }
-        }
-    }
-
-    private static ImageSource? ExtractAppIcon(string exePath)
-    {
-        try
-        {
-            using var icon = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
-            if (icon == null)
-                return null;
-
-            var source = Imaging.CreateBitmapSourceFromHIcon(
-                icon.Handle, System.Windows.Int32Rect.Empty,
-                BitmapSizeOptions.FromWidthAndHeight(48, 48));
-            source.Freeze();
-            return source;
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error($"Failed to extract app icon from {exePath}", ex);
-            return null;
-        }
-    }
-
     public ImageSource? SystemVolumeIcon => _systemIcon ??= LoadAppIconResource();
 
     private static ImageSource? LoadAppIconResource()
@@ -380,12 +201,202 @@ public sealed class AudioService
         }
     }
 
+    // ------------------------------------------------------------ internals
+
+    /// <summary>
+    /// Default endpoint first (the common case, fastest), then every other
+    /// active render endpoint, de-duplicated by endpoint id.
+    /// </summary>
+    private static List<MMDevice> GetCandidateDevices(MMDeviceEnumerator enumerator)
+    {
+        var devices = new List<MMDevice>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(MMDevice? device)
+        {
+            if (device == null)
+                return;
+
+            try
+            {
+                if (seen.Add(device.ID))
+                {
+                    devices.Add(device);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Unreadable audio endpoint skipped", ex);
+            }
+
+            try
+            {
+                device.Dispose();
+            }
+            catch
+            {
+                // Ignore.
+            }
+        }
+
+        foreach (var role in new[] { Role.Multimedia, Role.Console, Role.Communications })
+        {
+            try
+            {
+                Add(enumerator.GetDefaultAudioEndpoint(DataFlow.Render, role));
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error($"Default render endpoint unavailable for role {role}", ex);
+            }
+        }
+
+        try
+        {
+            using var all = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            foreach (var device in all)
+                Add(device);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Render endpoint enumeration failed", ex);
+        }
+
+        return devices;
+    }
+
+    private static AudioSessionControl? FindSession(MMDevice device, int pid, string? processName)
+    {
+        SessionCollection? sessions;
+        try
+        {
+            sessions = device.AudioSessionManager.Sessions;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"Session enumeration failed for \"{SafeDeviceName(device)}\"", ex);
+            return null;
+        }
+
+        try
+        {
+            // Pass 1: exact process id.
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                var session = TryGetSession(sessions, i);
+                if (session == null)
+                    continue;
+
+                uint sessionPid = GetSessionPid(session);
+                if (sessionPid != 0 && sessionPid == (uint)pid)
+                    return session;
+
+                session.Dispose();
+            }
+
+            if (string.IsNullOrWhiteSpace(processName))
+                return null;
+
+            // Pass 2: same executable name (launcher/helper processes).
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                var session = TryGetSession(sessions, i);
+                if (session == null)
+                    continue;
+
+                uint sessionPid = GetSessionPid(session);
+                if (sessionPid != 0 && sessionPid != (uint)pid &&
+                    NamesMatch(GetSessionProcessName(sessionPid), processName))
+                    return session;
+
+                session.Dispose();
+            }
+        }
+        finally
+        {
+            try
+            {
+                sessions.Dispose();
+            }
+            catch
+            {
+                // Ignore.
+            }
+        }
+
+        return null;
+    }
+
+    private static AudioSessionControl? TryGetSession(SessionCollection sessions, int index)
+    {
+        try
+        {
+            return sessions[index];
+        }
+        catch
+        {
+            // Stale session whose owner just exited — skip it.
+            return null;
+        }
+    }
+
+    private static uint GetSessionPid(AudioSessionControl session)
+    {
+        try
+        {
+            if (session.State == AudioSessionState.AudioSessionStateExpired)
+                return 0;
+
+            return session.GetProcessID;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     private static string? GetSessionProcessName(uint pid)
     {
         try
         {
-            using var process = System.Diagnostics.Process.GetProcessById((int)pid);
-            return process.ProcessName + ".exe";
+            using var process = Process.GetProcessById((int)pid);
+            return process.ProcessName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool NamesMatch(string? sessionProcessName, string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(sessionProcessName) || string.IsNullOrWhiteSpace(processName))
+            return false;
+
+        return string.Equals(
+            Path.GetFileNameWithoutExtension(sessionProcessName),
+            Path.GetFileNameWithoutExtension(processName),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool SafeMute(SimpleAudioVolume volume)
+    {
+        try
+        {
+            return volume.Mute;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? SafeDeviceName(MMDevice device)
+    {
+        try
+        {
+            return device.FriendlyName;
         }
         catch
         {
