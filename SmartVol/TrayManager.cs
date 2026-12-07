@@ -13,6 +13,7 @@ public sealed class TrayManager : IDisposable
 {
     private readonly AudioService _audio;
     private readonly AppConfig _config;
+    private readonly Action _onOpenPanel;
     private readonly Action _onSettings;
     private readonly Action _onFixHotkeys;
     private readonly Action _onRestartElevated;
@@ -24,6 +25,7 @@ public sealed class TrayManager : IDisposable
     public TrayManager(
         AudioService audio,
         AppConfig config,
+        Action onOpenPanel,
         Action onSettings,
         Action onFixHotkeys,
         Action onRestartElevated,
@@ -31,6 +33,7 @@ public sealed class TrayManager : IDisposable
     {
         _audio = audio;
         _config = config;
+        _onOpenPanel = onOpenPanel;
         _onSettings = onSettings;
         _onFixHotkeys = onFixHotkeys;
         _onRestartElevated = onRestartElevated;
@@ -42,10 +45,17 @@ public sealed class TrayManager : IDisposable
         _notify = new NotifyIcon
         {
             Icon = LoadIcon(),
-            Text = "SmartVol — Right Ctrl + Arrows",
+            Text = "SmartVol — Left-click for the mixer, Right Ctrl + Arrows for volume",
             Visible = true,
         };
-        _notify.DoubleClick += (_, _) => Safe(_onSettings);
+
+        // Left-click is the mixer panel; right-click keeps the classic menu.
+        _notify.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+                Safe(_onOpenPanel);
+        };
+
         RebuildMenu();
         AppLogger.Info("Tray icon started");
     }

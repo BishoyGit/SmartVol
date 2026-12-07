@@ -22,6 +22,8 @@ public partial class App : System.Windows.Application
     private AudioService? _audio;
     private AppIconService? _icons;
     private VolumeController? _controller;
+    private MixerService? _mixer;
+    private MixerWindow? _mixerWindow;
 
     public App()
     {
@@ -65,6 +67,7 @@ public partial class App : System.Windows.Application
 
         _audio = new AudioService();
         _icons = new AppIconService();
+        _mixer = new MixerService();
         _overlay = new OverlayWindow();
         _controller = new VolumeController(_overlay, _audio, _icons, _config);
 
@@ -77,6 +80,7 @@ public partial class App : System.Windows.Application
 
         _tray = new TrayManager(
             _audio, _config,
+            onOpenPanel: () => Dispatcher.BeginInvoke(ShowMixer),
             onSettings: () => Dispatcher.BeginInvoke(ShowSettings),
             onFixHotkeys: () => Dispatcher.BeginInvoke(() => Safe(() => _input?.Restart(), "Hotkey restart failed")),
             onRestartElevated: () => Dispatcher.BeginInvoke(RestartElevated),
@@ -88,11 +92,15 @@ public partial class App : System.Windows.Application
         {
             _tray?.RebuildMenu();
             _settings?.RefreshDevices();
+            _mixerWindow?.Refresh();
         }));
         _deviceWatcher.Start();
 
         if (e.Args.Contains("--show-settings", StringComparer.OrdinalIgnoreCase))
             Dispatcher.BeginInvoke(ShowSettings);
+
+        if (e.Args.Contains("--show-mixer", StringComparer.OrdinalIgnoreCase))
+            Dispatcher.BeginInvoke(ShowMixer);
 
         if (e.Args.Contains("--selftest-audio", StringComparer.OrdinalIgnoreCase))
             Dispatcher.BeginInvoke(RunAudioSelfTest);
@@ -234,6 +242,24 @@ public partial class App : System.Windows.Application
         }
     }
 
+    /// <summary>
+    /// Opens (or toggles) the tray mixer panel. The window is created lazily:
+    /// the panel is optional and costs a whole visual tree.
+    /// </summary>
+    private void ShowMixer()
+    {
+        try
+        {
+            _mixerWindow ??= new MixerWindow(
+                _mixer!, _icons!, _audio!, onSettings: ShowSettings);
+            _mixerWindow.ShowPanel();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Could not open the mixer panel", ex);
+        }
+    }
+
     private void ShowSettings()    {
         if (_settings != null)
         {
@@ -250,6 +276,7 @@ public partial class App : System.Windows.Application
                 _tray?.RebuildMenu();
                 _input?.SetBindings(
                     HotkeyBindings.FromConfig(_config!), _config!.HotkeyEitherSideModifiers);
+                _mixerWindow?.Refresh();
             },
             onCaptureStateChanged: suspended => _input?.SetSuspended(suspended));
         _settings.Closed += (_, _) => _settings = null;
@@ -340,6 +367,7 @@ public partial class App : System.Windows.Application
         Safe(() => _tray?.Dispose(), "Tray shutdown failed");
         Safe(() => _deviceWatcher?.Dispose(), "Device watcher shutdown failed");
         Safe(() => _input?.Dispose(), "Hotkey shutdown failed");
+        Safe(() => _mixerWindow?.Close(), "Mixer shutdown failed");
         Safe(() => _overlay?.Close(), "Overlay shutdown failed");
 
         AppLogger.Info("SmartVol shutting down");
